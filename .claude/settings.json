@@ -133,6 +133,10 @@
      {
       "type": "command",
       "command": "bash -lc 'root=\"${CLAUDE_PROJECT_DIR:-$PWD}\"; bash \"$root/automation/cleanup_ledger_gate.sh\" 2>/dev/null || true'"
+     },
+     {
+      "type": "command",
+      "command": "bash -lc 'root=\"${CLAUDE_PROJECT_DIR:-$PWD}\"; python3 \"$root/automation/claude_usage_audit.py\" guard --quiet 2>/dev/null || true'"
      }
     ]
    }
