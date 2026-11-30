@@ -286,6 +286,67 @@ def compute(target: str) -> dict:
     except Exception:
         pass
 
+    # 2d. depth backlog: signals that the bookkeeping is fine and the depth is not.
+    # Each emits ONE summary item: next_work returns three items, and listing every
+    # stale finding would fill the list for good.
+    #  (i)   P1/P2 findings stopped at tested/hypothesis for 7+ days. The claim that
+    #        matters most has no conclusion while new surfaces keep opening. Ranked first.
+    #  (ii)  Confirmed capabilities that no hypothesis requires. auto_chain draws an edge
+    #        only where one hypothesis requires what another provides.
+    #  (iii) Settled surfaces with must-test classes and no class record (asg_depth).
+    #  (iv)  Write-type tests nobody decided on: one authorization request, human queue.
+    try:
+        import asg as _asg
+        stale = _asg.stale_high_findings(target)
+        if stale:
+            tested = [r for r in stale if r["state"] == "tested"]
+            ages = [r["age_days"] for r in stale if r["age_days"] is not None]
+            head = ", ".join(r["finding_id"] for r in stale[:3])
+            items.append({
+                "kind": "high-stale",
+                "action": f"Settle high severity first: {len(stale)} P1/P2 undecided "
+                          f"({len(tested)} stopped at tested)",
+                "detail": (f"Oldest {max(ages) if ages else '?'} days. Start with {head}: "
+                           "tested -> fresh-context verifier or withdraw; hypothesis -> test or "
+                           f"withdraw. List: asg.py stale-high {target}"),
+                "skill": "bb-evidence-readiness", "priority": 1})
+        unspent = _asg.capabilities_unspent(target, state=state)
+        if len(unspent) >= 3:
+            items.append({
+                "kind": "chain-gap",
+                "action": f"Chain: {len(unspent)} confirmed capabilities are required by no hypothesis",
+                "detail": ("e.g. " + ", ".join(unspent[:3]) + ". Open `add-hypothesis --requires <cap>` "
+                           "for each, or run a chain deep-dive; without requires there is no chain edge."),
+                "skill": "bb-exploit-chain", "priority": 2})
+        import asg_depth
+        shallow = [r for r in asg_depth.view(target)["surfaces"]
+                   if r["state"] not in ("untested", "inconclusive")
+                   and r["applicable_classes"] and not r["tested_classes"]]
+        if shallow:
+            shallow.sort(key=lambda r: -len(r["applicable_classes"]))
+            top = shallow[0]
+            items.append({
+                "kind": "depth-gap",
+                "action": f"Add depth: {len(shallow)} settled surfaces have no class record",
+                "detail": (f"Start with a {top['node_type']} surface; must-test: "
+                           + ", ".join(top["applicable_classes"][:4])
+                           + f". List: asg.py depth {target}; then record-depth (negatives too)."),
+                "skill": "bb-web-vuln-scan", "priority": 2})
+        import write_test_plan
+        pending_writes = write_test_plan.plan(target)["counts"]
+        if pending_writes["write_surfaces"]:
+            items.append({
+                "kind": "write-authorization", "queue": "human",
+                "action": f"Decide write-type tests: {pending_writes['write_surfaces']} writable "
+                          "surfaces have no write-verb record",
+                "detail": (f"{pending_writes['service_impact']} may affect service. Review once: "
+                           f"automation/write_test_plan.py {target} (approve / sandbox replay / skip)."),
+                "skill": "bb-scope-safety-check", "priority": 2})
+    except LedgerReadError:
+        raise
+    except Exception:
+        pass
+
     # 3. untested surfaces (from ledger surface_state). A surface whose label matches a
     # technique pack gets that pack's SPECIFIC skill + its first must-test as the hint —
     # this is the 「面→技法→能力→下一跳」wiring (retriever), so the item points at the
@@ -326,7 +387,8 @@ def compute(target: str) -> dict:
     # capability-sweep 必須排在 scope-host 之前——「用現有憑證把既有的面重跑一輪」
     # 的報酬高於「再去測繪一個只知道存在的新主機」。某 target 最值錢的那條鏈全部發生在
     # 同一個信任邊界內，而當時兩者混在同一層，於是拿到 token 之後常跑去掃新子網域。
-    KIND_RANK = {"capability-unlock": -1, "research-intent": 0, "capability-sweep": 0, "scope-host": 1}
+    KIND_RANK = {"high-stale": -2, "capability-unlock": -1, "research-intent": 0, "capability-sweep": 0,
+                 "chain-gap": 0, "depth-gap": 0, "scope-host": 1}
     from reassessment import priorities as reassessment_priorities
     priorities = reassessment_priorities(state['loop'])
     items.sort(key=lambda x: (x["priority"],

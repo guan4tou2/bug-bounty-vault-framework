@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Test depth and ledger hygiene — 2026-11-30
+
+- Added per-surface depth records (`asg.py record-depth`, `asg.py depth`): the vulnerability classes, HTTP verbs and identities actually exercised on a surface. Classes are written to the existing surface × risk_area coverage ledger; verbs and identities use a `surface_depth` event. A `refuted` verdict that closes a surface with must-test classes now needs `--classes-tested`, with an explicit `--depth-waive '<reason>'` escape that stays in the ledger.
+- Added the `Pattern - Surface to Must-Test Technique Packs` note that `technique_pack.py` parses. Without it no surface had applicable classes.
+- Added `write_test_plan.py`: one authorization request for all pending write-type tests on a target, surfaced in the human queue of `next_work.py`.
+- Added `response_reflex.py` (PostToolUse): when a response shows 401/403, 405, a reflected parameter, a database error or a 5xx, the first checks for that signal are added to context once per session. Advisory only.
+- Added `hunt_depth_metrics.py`: requests per path, write-verb share, authenticated share, payload classes, skill loads and specialist dispatch, read from local session transcripts.
+- Ledger hygiene: new events carry `actor` when the writer is known; `record-finding` refuses malformed ids and stores severity as P1..P5; `asg.py stale-high` and new `status` fields report undecided P1/P2 findings, findings without severity and confirmed capabilities no hypothesis requires. `next_work.py` ranks the undecided high-severity findings first.
+- Added `gate_run.sh` so every PreToolUse shell gate records a block in `gate-events.jsonl`, and `gate_events_report.py` to list per-gate counts and gates with no events. Added `hook_context.py` to turn plain advisory output into `additionalContext`, which is the form a PostToolUse hook needs for the model to see it.
+- Fixed `evidence_refs.artifact_path` raising on a free-text value longer than the file-name limit, which made the whole target unreadable.
+
 ### Scoped planning, credential resources and supplemental research — 2026-11-17
 
 - Hardened applicability boundaries: unknown credential ownership stays pending until evidence-backed binding; unknown product versions can be researched but cannot support method adoption. Added account-wide rolling validation limits, persistent lock signals across token expiry, and credential-source copy/hash withholding before model processing.
