@@ -38,7 +38,8 @@ RELATIONS = {
     "tests": ({"intent"}, {"hypothesis"}),
 }
 BASES = {"observed", "source-claimed", "inferred", "unknown"}
-COMMON_NODE_FIELDS = {"node_kind", "id", "text", "at", "amend"}
+# `at` and `actor` are stamped by the ledger writer (asg.append_events).
+COMMON_NODE_FIELDS = {"node_kind", "id", "text", "at", "actor", "amend"}
 NODE_FIELDS = {
     "goal": {"criteria", "purpose", "parent_goal"},
     "intent": {"goals", "parents", "depends_on", "requires", "hypothesis", "priority"},

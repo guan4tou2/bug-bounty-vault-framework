@@ -419,6 +419,103 @@ def canonical_vuln_class(value: str) -> str:
     return v
 
 
+SEVERITY_ALIASES = {"critical": "P1", "crit": "P1", "high": "P2", "medium": "P3",
+                    "med": "P3", "moderate": "P3", "low": "P4", "info": "P5",
+                    "informational": "P5", "none": "P5"}
+HIGH_SEVERITIES = ("P1", "P2")
+# A finding id becomes a file name, a CLI argument and a wikilink target.
+FINDING_ID_STYLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{1,79}")
+
+
+def canonical_severity(value: str) -> str:
+    """One severity vocabulary in the ledger: P1..P5. Words map to it; anything
+    else is kept as written so the reader can see it instead of a silent guess."""
+    v = (value or "").strip()
+    if re.fullmatch(r"[Pp][1-5]", v):
+        return v.upper()
+    return SEVERITY_ALIASES.get(v.lower(), v)
+
+
+def event_actor() -> str | None:
+    """Who is writing this event. Unknown stays unknown: no value is invented
+    from file times or from which session wrote last."""
+    explicit = os.environ.get("BB_ACTOR", "").strip()
+    if explicit:
+        return explicit
+    session = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
+    if session:
+        return "claude-code:" + session[:8]
+    return None
+
+
+def _finding_clock(target: str | Path) -> dict[str, dict]:
+    """Per finding: merged severity and the time of its last state change."""
+    out: dict[str, dict] = {}
+    for e in _events_of(target):
+        fid = e.get("finding_id")
+        if fid is None:
+            continue
+        rec = out.setdefault(str(fid), {"state": "hypothesis", "since": None, "severity": ""})
+        if e.get("type") == "finding":
+            rec["since"] = rec["since"] or e.get("at") or e.get("ts")
+            if e.get("severity"):
+                rec["severity"] = canonical_severity(str(e["severity"]))
+        elif e.get("type") == "finding_state":
+            rec["state"] = e.get("to")
+            rec["since"] = e.get("at") or rec["since"]
+    return out
+
+
+def stale_high_findings(target: str | Path, *, days: int = 7) -> list[dict]:
+    """P1/P2 findings that stopped at `tested` or `hypothesis` for `days` or more.
+
+    A high-severity lead that is neither verified nor withdrawn is the most
+    expensive kind of open work: the next round opens new surfaces while the
+    claim that matters most stays undecided. An event with no timestamp counts
+    as stale, because nothing shows it is recent."""
+    import datetime as _dt
+    now = _dt.datetime.now().astimezone()
+    out = []
+    for fid, rec in _finding_clock(target).items():
+        if rec["severity"] not in HIGH_SEVERITIES or rec["state"] not in ("tested", "hypothesis"):
+            continue
+        age = None
+        try:
+            since = _dt.datetime.fromisoformat(str(rec["since"]).replace("Z", "+00:00"))
+            if since.tzinfo is None:
+                since = since.astimezone()
+            age = (now - since).days
+        except (TypeError, ValueError):
+            pass
+        if age is None or age >= days:
+            out.append({"finding_id": fid, "severity": rec["severity"],
+                        "state": rec["state"], "age_days": age})
+    out.sort(key=lambda r: (r["severity"], 0 if r["state"] == "tested" else 1,
+                            -(r["age_days"] if r["age_days"] is not None else 10**6)))
+    return out
+
+
+def findings_without_severity(target: str | Path) -> list[str]:
+    """Open findings past `hypothesis` with no severity: they cannot be ranked."""
+    return sorted(fid for fid, rec in _finding_clock(target).items()
+                  if not rec["severity"] and rec["state"] in EVIDENCED_STATES)
+
+
+def capabilities_unspent(target: str | Path, *, state: Optional[dict] = None) -> list[str]:
+    """Confirmed capabilities that no hypothesis requires.
+
+    `auto_chain` draws an edge only where one hypothesis requires what another
+    provides. A capability nobody requires produces no edge, so a target can hold
+    many capabilities and still show chain_edges = 0."""
+    if state is None:
+        state = read_state(target)
+    if state["source"] != "ledger":
+        return []
+    required = {str(r) for e in state["loop"].events if e.get("type") == "hypothesis"
+                for r in (e.get("requires") or [])}
+    return sorted(c for c in state["capsule"].get("capabilities", []) if c not in required)
+
+
 def nonstandard_vuln_classes(target: str | Path) -> dict[str, str]:
     """finding_id → 正規化後仍不符 kebab-case 慣例的 vuln_class。
 
@@ -653,8 +750,14 @@ def record_finding(target: str | Path, finding_id: str, *,
     existing = finding_state(target, finding_id)
     if existing is not None:
         return {"ok": False, "reason": f"{finding_id} already in ledger (state: {existing})"}
+    if not FINDING_ID_STYLE.fullmatch(str(finding_id)):
+        return {"ok": False, "reason":
+                f"finding id {finding_id!r} 格式不符：只接受英數字、`.`、`_`、`-`，"
+                f"2–80 字元，開頭為英數字（ID 會成為檔名、CLI 參數與 wikilink）"}
     if data.get("vuln_class"):
         data["vuln_class"] = canonical_vuln_class(str(data["vuln_class"]))
+    if data.get("severity"):
+        data["severity"] = canonical_severity(str(data["severity"]))
     known = surface_state(target)
     names = [str(r) for r in resolves]
     if not names:
@@ -698,11 +801,16 @@ def append_events(target: str | Path, events: list[tuple[str, dict]], *,
     # as they are; anything reading `at` must treat it as optional.
     import datetime as _dt
     now = _dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    # Without a writer on the event, "which session recorded this verdict" can only
+    # be guessed. New events name the writer when it is known.
+    actor = event_actor()
     try:
         loop = HuntLoop.load(led)
         for kind, data in events:
             data = dict(data)
             data.setdefault("at", now)
+            if actor and "actor" not in data:
+                data["actor"] = actor
             if "evidence" in data:
                 data["evidence"] = normalize_evidence(
                     data["evidence"], led.parent.parent,
@@ -1968,6 +2076,16 @@ def project_all(target: str | Path) -> dict:
     return result
 
 
+def _depth_summary(target: str | Path) -> dict:
+    try:
+        import asg_depth
+        return asg_depth.summary(target)
+    except LedgerReadError:
+        raise
+    except Exception:
+        return {}
+
+
 def status(target: str | Path) -> dict:
     """The SINGLE SOURCE for target statistics. Never hand-write these numbers."""
     led = ledger_path(target)
@@ -1996,6 +2114,7 @@ def status(target: str | Path) -> dict:
     _impact_blocked = surfaces_impact_blocked(target)
     _exhausted = root_cause_exhaustion(target)
     chains = auto_chain(target, state=state)
+    _stale_high = stale_high_findings(target)
     return {
         "target": _basename(target),
         "profile": genesis.get("profile", "web"),
@@ -2063,6 +2182,16 @@ def status(target: str | Path) -> dict:
         # Settled = decided one way or the other (confirmed / refuted / operator-
         # asserted tested). This, not `total - untested`, is the coverage numerator.
         "surfaces_settled": len(surfaces) - untested - inconclusive,
+        # P1/P2 stopped at tested/hypothesis for 7+ days: decide these (verify or
+        # withdraw) before opening new surfaces. Detail: `asg.py stale-high <t>`.
+        "findings_high_stale": len(_stale_high),
+        "findings_high_stale_tested": sum(1 for r in _stale_high if r["state"] == "tested"),
+        "findings_without_severity": len(findings_without_severity(target)),
+        # Capabilities no hypothesis requires. Each is a chain that was never drawn.
+        "capabilities_unspent": len(capabilities_unspent(target, state=state)),
+        # Depth (asg_depth): a settled surface with must-test classes and no class
+        # record was closed without saying what was tested. Detail: `asg.py depth <t>`.
+        **_depth_summary(target),
         "chain_edges": len(chains.get("chain_edges", [])),
         "chain_entry_points": len(chains.get("entry_points", [])),
         # How far behind the ledger the cached snapshot is. 某 target's snapshot sat 37
@@ -2163,7 +2292,8 @@ def _main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="ASG single-authority resolver + projections.")
     ap.add_argument("action", choices=["paths", "project", "snapshot", "migrate", "chains",
                                        "auto-chain", "surfaces", "add-surface", "phase",
-                                       "advance-phase", "finding-state", "record-finding",
+                                       "advance-phase", "finding-state", "stale-high", "record-depth", "depth",
+                                       "record-finding",
                                        "advance-finding", "status", "pending-workers",
                                        "complete-worker", "queue-workers", "needs-human-go",
                                        "record-verdict", "add-hypothesis",
@@ -2351,6 +2481,48 @@ def _main(argv: list[str]) -> int:
         reason = " ".join(a.extra[1:])
         print(json.dumps(advance_phase(a.target, to, reason=reason),
                          ensure_ascii=False, indent=2))
+    elif a.action == "record-depth":
+        # What was actually exercised on one surface. A declaration of work done
+        # (like an observation): no verdict, no capability.
+        import asg_depth
+        pos, fl = _split_flags(a.extra)
+        if not pos or not (fl.get("classes") or fl.get("verbs") or fl.get("identities")):
+            print("usage: asg.py record-depth <target> <surface> "
+                  "[--classes <sqli,xss,...>] [--verbs <GET,POST,PUT,...>] "
+                  "[--identities <anon,user,admin,...>]\n"
+                  "       [--result negative|positive|blocked|inconclusive] "
+                  "[--evidence <ref>] [--note '<送了什麼、看到什麼>']\n"
+                  "  類別寫進 coverage ledger（同 coverage_matrix.py）；陰性類別結果必帶 --evidence 或 --note。\n"
+                  "  陰性結果也要記：沒記就沒有人知道這一類測過。", file=sys.stderr)
+            return 1
+        res = asg_depth.record(a.target, pos[0], classes=fl.get("classes", ""),
+                               verbs=fl.get("verbs", ""), identities=fl.get("identities", ""),
+                               result=fl.get("result") or "negative",
+                               evidence=fl.get("evidence"), note=fl.get("note"))
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    elif a.action == "depth":
+        # Read-only. `depth <t>` lists surfaces that still miss must-test classes;
+        # `depth <t> <surface>` shows one surface in full.
+        import asg_depth
+        pos, fl = _split_flags(a.extra)
+        data = asg_depth.view(a.target, pos[0] if pos else None)
+        if not pos and "all" not in fl:
+            rows = [r for r in data["surfaces"] if r["missing_classes"]]
+            rows.sort(key=lambda r: (r["state"] in ("untested", "inconclusive"), -len(r["missing_classes"])))
+            data = {"target": data["target"], "summary": asg_depth.summary(a.target),
+                    "surfaces_missing_classes": len(rows), "surfaces": rows[:int(fl.get("limit") or 20)],
+                    "next": "technique_pack.py for-node <node_type> 取必測清單；測完用 "
+                            "record-depth 記（陰性也記）。"}
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    elif a.action == "stale-high":
+        # Read-only. P1/P2 findings stopped at tested/hypothesis; `--days N` (default 7).
+        _, fl = _split_flags(a.extra)
+        rows = stale_high_findings(a.target, days=int(fl.get("days") or 7))
+        print(json.dumps({"target": _basename(a.target), "count": len(rows), "findings": rows,
+                          "next": "tested → 派 fresh-context verifier（cvss-adversary）或 withdraw；"
+                                  "hypothesis → 測試或 withdraw。先收這些再開新面。"},
+                         ensure_ascii=False, indent=2))
     elif a.action == "finding-state":
         if len(a.extra) < 1:
             print("usage: asg.py finding-state <target> <finding-id>", file=sys.stderr)
@@ -2400,6 +2572,8 @@ def _main(argv: list[str]) -> int:
                                 ("hold", "submit_hold"), ("unhold", "submit_unhold")):
                 if fl.get(flag):
                     patch[field] = fl[flag]
+            if patch.get("severity"):
+                patch["severity"] = canonical_severity(patch["severity"])
             if fl.get("provides"):
                 patch["provides"] = _csv(fl["provides"])
             # `--amend --resolves`：補上「這個 finding 關掉了哪個面」。
@@ -2502,6 +2676,8 @@ def _main(argv: list[str]) -> int:
                   "[--evidence <path>] [--provides <cap>[,...]] [--confidence <level>] "
                   "[--vuln-class <class>] [--root-cause <key>] [--strategy <NAME>] "
                   "[--dismissal <" + "|".join(sorted(DISMISSALS)) + ">]\n"
+                  "       refuted + --resolves 的面若有必測包：--classes-tested <類別,…> "
+                  "[--verbs-tested …] [--identities-tested …]（逃生口 --depth-waive '<理由>'）\n"
                   "       refuted 必須帶 --vuln-class 或 --root-cause"
                   "（逃生口 --unclassified '<理由>'）\n"
                   "       --strategy 會自動補登 hypothesis event——這是互動 session "
@@ -2545,6 +2721,33 @@ def _main(argv: list[str]) -> int:
                       "  真的分不出類別 → --unclassified '<理由>'"
                       "（明示且留在 ledger 裡，不是靜默放行）", file=sys.stderr)
                 return 1
+        # ── 陰性關面要說測了哪幾類 ─────────────────────────────────────
+        # refuted + --resolves 會把面翻成「已測」。面的型別有必測包、而 ledger 裡這個面
+        # 一筆類別紀錄都沒有時，這次關面就是「看一眼就走」。
+        # 和上面 refuted 的分組鍵同一種處理：必填，附明示逃生口。
+        if verdict == "refuted" and fl.get("resolves"):
+            import asg_depth
+            _gaps = asg_depth.closure_gap(a.target, _csv(fl["resolves"]), fl.get("classes-tested", ""))
+            if _gaps and not fl.get("depth-waive"):
+                _first = next(iter(_gaps))
+                print("陰性關面必須說明測了哪幾類。以下的面有必測包，但沒有任何類別紀錄：\n"
+                      + "".join(f"  • {n}：{', '.join(c)}\n" for n, c in _gaps.items())
+                      + f"  已測 → 加 --classes-tested <類別,…>（會寫成 depth 紀錄），"
+                        f"或先跑 asg.py record-depth {a.target} '{_first}' --classes …\n"
+                        "  沒測 → 這不是 refuted：先跑 technique_pack.py for-node <node_type> 的必測清單，"
+                        "或記 inconclusive。\n"
+                        "  這個面確實不適用任何類別 → --depth-waive '<理由>'"
+                        "（明示且留在 ledger，不是靜默放行）", file=sys.stderr)
+                return 1
+            if fl.get("depth-waive"):
+                data["depth_waive"] = fl["depth-waive"]
+            if fl.get("classes-tested"):
+                for _name in _csv(fl["resolves"]):
+                    asg_depth.record(a.target, _name, classes=fl["classes-tested"],
+                                     verbs=fl.get("verbs-tested", ""),
+                                     identities=fl.get("identities-tested", ""), result="negative",
+                                     evidence=fl.get("evidence"),
+                                     note=f"refuted verdict {hyp}")
         # `--dismissal`：為什麼這條不算洞。與 vuln_class（是哪一類漏洞）分開記，
         # 否則「這是 SSRF」與「這是設計如此」會擠在同一欄，之後分不開。
         if fl.get("dismissal"):

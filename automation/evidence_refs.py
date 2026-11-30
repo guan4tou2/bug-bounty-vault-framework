@@ -17,12 +17,18 @@ _PATHISH = re.compile(r"[\\/]|\.(txt|json|jsonl|md|log|har|pcap|png|jpe?g|html?|
 def artifact_path(value, base=None):
     if not isinstance(value, str) or not value.strip():
         return None
-    candidate = Path(value).expanduser()
-    if candidate.is_absolute():
-        return candidate if candidate.is_file() else None
-    for root in (base, Path.cwd(), VAULT_ROOT):
-        if root is not None and (Path(root) / candidate).is_file():
-            return Path(root) / candidate
+    # A long free-text observation is not a path. Probing it raises ENAMETOOLONG,
+    # and one such legacy verdict makes the whole target unreadable (read_state,
+    # status and next_work all crash on it).
+    try:
+        candidate = Path(value).expanduser()
+        if candidate.is_absolute():
+            return candidate if candidate.is_file() else None
+        for root in (base, Path.cwd(), VAULT_ROOT):
+            if root is not None and (Path(root) / candidate).is_file():
+                return Path(root) / candidate
+    except (OSError, ValueError, RuntimeError):
+        return None
     return None
 
 
